@@ -31,14 +31,14 @@ DONATE = "https://buymeacoffee.com/chrislane"
 HEX = re.compile(r"#[0-9a-fA-F]{6}")
 COLOURS = {"bg": "Background", "card": "Card", "digits": "Digits", "head": "Heading", "over": "Overtime digits"}
 CHIMES = {"Descending": (783.99, 659.25, 523.25), "Ascending": (523.25, 659.25, 783.99)}  # G5 E5 C5
-INTS = {"minutes": (0, 999), "seconds": (0, 59), "head_pct": (5, 30), "foot_pct": (3, 20), "volume": (0, 100), "screen": (0, 16)}
+INTS = {"minutes": (0, 999), "seconds": (0, 59), "head_pct": (5, 30), "foot_pct": (3, 20), "full_gap": (0, 25), "volume": (0, 100), "screen": (0, 16)}
 
 
 def defaults():
     f = QApplication.font().family()
     return dict(mode="Timer", minutes=50, seconds=0, heading="Round Timer", head_font=f, digit_font=f,
                 head_pct=14, foot_pct=8, bg="#111111", card="#2b2b2b", digits="#f2f2f2", head="#ffffff", over="#ff3b30",
-                volume=80, mute=False, screen=0, chime="Descending", subtext="")
+                volume=80, mute=False, full_gap=0, true_full=False, screen=0, chime="Descending", subtext="")
 
 
 def load(cfg):
@@ -68,8 +68,9 @@ def load(cfg):
         cfg["chime"] = data["chime"]
     if data.get("mode") in ("Timer", "Stopwatch"):
         cfg["mode"] = data["mode"]
-    if isinstance(data.get("mute"), bool):
-        cfg["mute"] = data["mute"]
+    for k in ("mute", "true_full"):
+        if isinstance(data.get(k), bool):
+            cfg[k] = data[k]
 
 
 # ---------- airport-style chime (synthesised, nothing to download) ----------
@@ -303,6 +304,11 @@ class SettingsDialog(QDialog):
         self.foot_pct.setRange(*INTS["foot_pct"])
         self.foot_pct.setValue(cfg["foot_pct"])
         self.buttons = {k: ColourButton(cfg[k]) for k in COLOURS}
+        self.full_gap = QSpinBox()
+        self.full_gap.setRange(*INTS["full_gap"])
+        self.full_gap.setValue(cfg["full_gap"])
+        self.true_full = QCheckBox("True full screen (covers the ticker and taskbar)")
+        self.true_full.setChecked(cfg["true_full"])
         self.chime_box = QComboBox()
         self.chime_box.addItems(list(CHIMES))
         self.chime_box.setCurrentText(cfg["chime"])
@@ -320,6 +326,8 @@ class SettingsDialog(QDialog):
         form.addRow("Lower text size (% of height)", self.foot_pct)
         for k, label in COLOURS.items():
             form.addRow(f"{label} colour", self.buttons[k])
+        form.addRow("Full screen: spare space at bottom (%)", self.full_gap)
+        form.addRow(self.true_full)
         form.addRow("Chime sound", self.chime_box)
         form.addRow("Chime volume", self.volume)
         form.addRow(self.mute, test)
@@ -331,7 +339,8 @@ class SettingsDialog(QDialog):
     def values(self):
         out = {"head_font": self.head_font.currentFont().family(), "digit_font": self.digit_font.currentFont().family(),
                "head_pct": self.pct.value(), "foot_pct": self.foot_pct.value(),
-               "chime": self.chime_box.currentText(), "volume": self.volume.value(), "mute": self.mute.isChecked()}
+               "chime": self.chime_box.currentText(), "full_gap": self.full_gap.value(),
+               "true_full": self.true_full.isChecked(), "volume": self.volume.value(), "mute": self.mute.isChecked()}
         out.update({k: b.value for k, b in self.buttons.items()})
         return out
 
@@ -340,6 +349,7 @@ class SettingsDialog(QDialog):
 class RoundTimer(QWidget):
     def __init__(self):
         super().__init__()
+        self.full, self.normal_geom = False, None
         self.setWindowTitle("Round Timer")
         self.resize(1100, 720)
         self.setMinimumSize(620, 460)
@@ -428,7 +438,7 @@ class RoundTimer(QWidget):
         if not hasattr(self, "controls"):  # events can arrive before the window is fully built
             return
         W, H, ch = self.width(), self.height(), self.controls.sizeHint().height()
-        if self.isFullScreen():
+        if self.full:
             self.display.setGeometry(0, 0, W, H)
             self.controls.setGeometry(0, H - ch, W, ch)
             self.controls.raise_()
@@ -443,36 +453,53 @@ class RoundTimer(QWidget):
         self.relayout()
 
     def toggle_fullscreen(self):
-        if self.isFullScreen():
+        """Fills the space the ticker and taskbar leave free, unless true full screen is chosen."""
+        if self.full:
             self.exit_fullscreen()
             return
         screens = QGuiApplication.screens()
         scr = screens[min(self.screen_box.currentIndex(), len(screens) - 1)]
+        self.normal_geom = self.geometry()
         if self.windowHandle():
             self.windowHandle().setScreen(scr)
         g = scr.geometry()
         self.setGeometry(g.x() + 60, g.y() + 60, 1000, 640)
-        self.showFullScreen()
+        self.full = True
+        if self.cfg["true_full"]:
+            self.showFullScreen()
+        else:
+            gap = int(g.height() * self.cfg["full_gap"] / 100)
+            self.setWindowFlag(Qt.FramelessWindowHint, True)
+            self.show()
+            self.setGeometry(scr.availableGeometry().adjusted(0, 0, 0, -gap))
+        self.relayout()
         self.poke()
 
     def exit_fullscreen(self):
+        if not self.full:
+            return
+        self.full = False
+        self.hide_timer.stop()
         if self.isFullScreen():
-            self.hide_timer.stop()
             self.showNormal()
-            self.controls.show()
-            self.unsetCursor()
-            self.display.unsetCursor()
-            self.relayout()
+        else:
+            self.setWindowFlag(Qt.FramelessWindowHint, False)
+            self.show()
+            if self.normal_geom:
+                self.setGeometry(self.normal_geom)
+        self.controls.show()
+        self.display.unsetCursor()
+        self.relayout()
 
     def poke(self):  # mouse moved: show controls for a few seconds
-        if self.isFullScreen():
+        if self.full:
             self.controls.show()
             self.controls.raise_()
             self.display.unsetCursor()
             self.hide_timer.start()
 
     def hide_controls(self):
-        if self.isFullScreen():
+        if self.full:
             self.controls.hide()
             self.display.setCursor(Qt.BlankCursor)
 
