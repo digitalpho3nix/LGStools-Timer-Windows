@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Round Timer - flip-clock timer and stopwatch for event screens."""
+"""Round Timer - flip-clock timers for event screens, controlled from one window."""
 import json, math, os, re, shutil, subprocess, sys, time, wave
 from array import array
 from pathlib import Path
@@ -7,9 +7,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QKeySequence, QPainter,
                            QPainterPath, QShortcut)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-    QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSlider, QSpinBox, QVBoxLayout,
-    QWidget)
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+    QFontComboBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
+    QSlider, QSpinBox, QVBoxLayout, QWidget)
 
 if getattr(sys, "frozen", False):  # packaged app: keep the bundle itself unchanged
     if sys.platform == "win32":
@@ -31,14 +31,48 @@ DONATE = "https://buymeacoffee.com/chrislane"
 HEX = re.compile(r"#[0-9a-fA-F]{6}")
 COLOURS = {"bg": "Background", "card": "Card", "digits": "Digits", "head": "Heading", "over": "Overtime digits"}
 CHIMES = {"Descending": (783.99, 659.25, 523.25), "Ascending": (523.25, 659.25, 783.99)}  # G5 E5 C5
-INTS = {"minutes": (0, 999), "seconds": (0, 59), "head_pct": (5, 30), "foot_pct": (3, 20), "full_gap": (0, 25), "volume": (0, 100), "screen": (0, 16)}
+INTS = {"head_pct": (5, 30), "foot_pct": (3, 20), "full_gap": (0, 25), "volume": (0, 100)}
+TIMER_INTS = {"minutes": (0, 999), "seconds": (0, 59)}
+LAYOUTS = ("Stacked", "Side by side")
+MAX_SCREENS = 4
+PER_SCREEN = 2
+MAX_TIMERS = MAX_SCREENS * PER_SCREEN  # two timers for each external display
+
+
+def timer_defaults(i):
+    return dict(mode="Timer", minutes=50, seconds=0, heading="Round Timer" if i == 0 else f"Timer {i + 1}",
+                subtext="", show=True, chime=True)  # show: whether it appears on its display
 
 
 def defaults():
     f = QApplication.font().family()
-    return dict(mode="Timer", minutes=50, seconds=0, heading="Round Timer", head_font=f, digit_font=f,
-                head_pct=14, foot_pct=8, bg="#111111", card="#2b2b2b", digits="#f2f2f2", head="#ffffff", over="#ff3b30",
-                volume=80, mute=False, full_gap=0, true_full=False, screen=0, chime="Descending", subtext="")
+    return dict(head_font=f, digit_font=f, head_pct=14, foot_pct=8, bg="#111111", card="#2b2b2b",
+                digits="#f2f2f2", head="#ffffff", over="#ff3b30", volume=80, mute=False, full_gap=0,
+                true_full=False, chime="Descending", pair_layout="Stacked",
+                timers=[timer_defaults(i) for i in range(MAX_TIMERS)])
+
+
+def clean_timer(raw, base):
+    t = dict(base)
+    if not isinstance(raw, dict):
+        return t
+    for k, (lo, hi) in TIMER_INTS.items():
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            t[k] = max(lo, min(hi, v))
+    for k, limit in (("heading", 100), ("subtext", 150)):
+        if isinstance(raw.get(k), str):
+            t[k] = raw[k][:limit]
+    v = raw.get("show")
+    if isinstance(v, bool):
+        t["show"] = v
+    elif isinstance(v, int):
+        t["show"] = v >= 0  # older versions stored a screen number, with -1 meaning hidden
+    if raw.get("mode") in ("Timer", "Stopwatch"):
+        t["mode"] = raw["mode"]
+    if isinstance(raw.get("chime"), bool):
+        t["chime"] = raw["chime"]
+    return t
 
 
 def load(cfg):
@@ -61,16 +95,18 @@ def load(cfg):
         v = data.get(k)
         if isinstance(v, str) and 0 < len(v) < 100:
             cfg[k] = v
-    for k, limit in (("heading", 100), ("subtext", 150)):
-        if isinstance(data.get(k), str):
-            cfg[k] = data[k][:limit]
     if data.get("chime") in CHIMES:
         cfg["chime"] = data["chime"]
-    if data.get("mode") in ("Timer", "Stopwatch"):
-        cfg["mode"] = data["mode"]
+    if data.get("pair_layout") in LAYOUTS:
+        cfg["pair_layout"] = data["pair_layout"]
     for k in ("mute", "true_full"):
         if isinstance(data.get(k), bool):
             cfg[k] = data[k]
+    raw = data.get("timers")
+    if not isinstance(raw, list):
+        raw = [data]  # settings saved by the single-timer version
+    for i, item in enumerate(raw[:MAX_TIMERS]):
+        cfg["timers"][i] = clean_timer(item, cfg["timers"][i])
 
 
 # ---------- airport-style chime (synthesised, nothing to download) ----------
@@ -140,7 +176,7 @@ class FlipDisplay(QWidget):
 
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
-        self.cfg, self.moved = cfg, None
+        self.cfg, self.moved, self.edge = cfg, None, None  # edge: "top" or "left" draws a divider
         self.chars, self.prev, self.started = [], [], []
         self.n_min, self.negative, self.red, self.heading, self.subtext = 2, False, False, "", ""
         self.setMouseTracking(True)
@@ -235,6 +271,9 @@ class FlipDisplay(QWidget):
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         p.fillRect(self.rect(), QColor(c["bg"]))
         W, H, n = self.width(), self.height(), len(self.chars)
+        if self.edge:  # divider between two clocks sharing one screen
+            line = QColor(c["card"])
+            p.fillRect(QRectF(0, 0, W, 3) if self.edge == "top" else QRectF(0, 0, 3, H), line)
         head_h = H * c["head_pct"] / 100 if self.heading.strip() else 0
         foot_h = H * c["foot_pct"] / 100 if self.subtext.strip() else 0
         if head_h:
@@ -309,6 +348,9 @@ class SettingsDialog(QDialog):
         self.full_gap.setValue(cfg["full_gap"])
         self.true_full = QCheckBox("True full screen (covers the ticker and taskbar)")
         self.true_full.setChecked(cfg["true_full"])
+        self.pair_box = QComboBox()
+        self.pair_box.addItems(LAYOUTS)
+        self.pair_box.setCurrentText(cfg["pair_layout"])
         self.chime_box = QComboBox()
         self.chime_box.addItems(list(CHIMES))
         self.chime_box.setCurrentText(cfg["chime"])
@@ -322,6 +364,7 @@ class SettingsDialog(QDialog):
                                                  "chime": self.chime_box.currentText()}))
         form.addRow("Heading font", self.head_font)
         form.addRow("Digit font", self.digit_font)
+        form.addRow("Two timers on one screen", self.pair_box)
         form.addRow("Heading size (% of height)", self.pct)
         form.addRow("Lower text size (% of height)", self.foot_pct)
         for k, label in COLOURS.items():
@@ -338,172 +381,82 @@ class SettingsDialog(QDialog):
 
     def values(self):
         out = {"head_font": self.head_font.currentFont().family(), "digit_font": self.digit_font.currentFont().family(),
-               "head_pct": self.pct.value(), "foot_pct": self.foot_pct.value(),
+               "pair_layout": self.pair_box.currentText(), "head_pct": self.pct.value(), "foot_pct": self.foot_pct.value(),
                "chime": self.chime_box.currentText(), "full_gap": self.full_gap.value(),
                "true_full": self.true_full.isChecked(), "volume": self.volume.value(), "mute": self.mute.isChecked()}
         out.update({k: b.value for k, b in self.buttons.items()})
         return out
 
 
-# ---------- main window ----------
-class RoundTimer(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.full, self.normal_geom = False, None
-        self.setWindowTitle("Round Timer")
-        self.resize(1100, 720)
-        self.setMinimumSize(620, 460)
-        self.cfg = defaults()
-        load(self.cfg)
-        self.chime = Chime()
+# ---------- timers, outputs and the control window ----------
+class TimerPanel(QGroupBox):
+    """One timer: its own controls, a live preview, and the clocks it drives on the displays."""
+
+    def __init__(self, owner, index, t):
+        super().__init__(f"Timer {index + 1}")
+        self.owner, self.sinks = owner, []
         self.base, self.t0, self.expired = 0.0, None, False
-
-        self.display = FlipDisplay(self.cfg, self)
-        self.display.moved = self.poke
-        self.controls = QWidget(self)
-        self.controls.setAutoFillBackground(True)
-
-        self.mode = QComboBox()
-        self.mode.addItems(["Timer", "Stopwatch"])
-        self.mode.setCurrentText(self.cfg["mode"])
-        self.minutes, self.seconds = QSpinBox(), QSpinBox()
-        self.minutes.setRange(*INTS["minutes"])
-        self.seconds.setRange(*INTS["seconds"])
-        self.minutes.setValue(self.cfg["minutes"])
-        self.seconds.setValue(self.cfg["seconds"])
-        self.heading = QLineEdit(self.cfg["heading"])
+        self.preview = FlipDisplay(owner.cfg)
+        self.preview.setMinimumSize(300, 150)
+        self.heading = QLineEdit(t["heading"])
         self.heading.setPlaceholderText("Heading, e.g. One Piece Fridays")
         self.heading.setMaxLength(100)
-        self.display.heading = self.cfg["heading"]
-        self.subtext = QLineEdit(self.cfg["subtext"])
+        self.subtext = QLineEdit(t["subtext"])
         self.subtext.setPlaceholderText("Please report your results through the app")
         self.subtext.setMaxLength(150)
-        self.display.subtext = self.cfg["subtext"]
+        self.mode = QComboBox()
+        self.mode.addItems(["Timer", "Stopwatch"])
+        self.mode.setCurrentText(t["mode"])
+        self.minutes, self.seconds = QSpinBox(), QSpinBox()
+        self.minutes.setRange(*TIMER_INTS["minutes"])
+        self.seconds.setRange(*TIMER_INTS["seconds"])
+        self.minutes.setValue(t["minutes"])
+        self.seconds.setValue(t["seconds"])
+        self.chime_on = QCheckBox("Chime")
+        self.chime_on.setChecked(t["chime"])
         self.start_btn, reset = QPushButton("Start"), QPushButton("Reset")
-        self.screen_box = QComboBox()
-        for i, s in enumerate(QGuiApplication.screens()):
-            self.screen_box.addItem(f"{i + 1}: {s.name()} {s.geometry().width()}x{s.geometry().height()}")
-        if self.cfg["screen"] < self.screen_box.count():
-            self.screen_box.setCurrentIndex(self.cfg["screen"])
-        full, settings = QPushButton("Full screen"), QPushButton("Appearance and sound...")
+        self.show_chk = QCheckBox("Show on display")
+        self.show_chk.setChecked(t["show"])
 
-        top, middle, bottom = QHBoxLayout(), QHBoxLayout(), QHBoxLayout()
-        middle.addWidget(QLabel("Text below clock"))
-        middle.addWidget(self.subtext, 1)
-        for w in (self.mode, self.minutes, QLabel("min"), self.seconds, QLabel("sec")):
-            top.addWidget(w)
-        top.addWidget(self.heading, 1)
-        for w in (self.start_btn, reset, QLabel("Screen:"), self.screen_box, full, settings):
-            bottom.addWidget(w)
-        links = [("Website", WEBSITE), ("Buy me a coffee", DONATE),
-                 ("Freeware licence", Path(ICON.parent / "LICENSE.txt").as_uri()),
-                 ("LGPL v3 licence", "https://www.gnu.org/licenses/lgpl-3.0.html"),
-                 ("Qt for Python licences", "https://doc.qt.io/qtforpython-6/licenses.html")]
-        html = " | ".join(f'<a href="{u}">{n}</a>' for n, u in links)
-        footer = QLabel(f"{CREDITS}. Built with PySide6 (Qt), used under the LGPL v3.<br>{html}")
-        footer.setAlignment(Qt.AlignCenter)
-        footer.setOpenExternalLinks(True)
-        lay = QVBoxLayout(self.controls)
-        lay.addLayout(top)
-        lay.addLayout(middle)
-        lay.addLayout(bottom)
-        lay.addWidget(footer)
-        for kind in (QPushButton, QComboBox):
-            for w in self.controls.findChildren(kind):
-                w.setFocusPolicy(Qt.NoFocus)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.preview, 1)
+        for label, edit in (("Heading", self.heading), ("Lower text", self.subtext)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(edit, 1)
+            lay.addLayout(row)
+        row = QHBoxLayout()
+        for w in (self.mode, self.minutes, QLabel("min"), self.seconds, QLabel("sec"), self.chime_on):
+            row.addWidget(w)
+        row.addStretch(1)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        for w in (self.start_btn, reset, self.show_chk):
+            row.addWidget(w)
+        lay.addLayout(row)
 
         self.start_btn.clicked.connect(self.toggle)
         reset.clicked.connect(self.reset)
-        full.clicked.connect(self.toggle_fullscreen)
-        settings.clicked.connect(self.open_settings)
         self.mode.currentTextChanged.connect(self.mode_changed)
-        self.heading.textChanged.connect(self.heading_changed)
-        self.subtext.textChanged.connect(self.subtext_changed)
-        self.heading.returnPressed.connect(self.setFocus)
-        self.subtext.returnPressed.connect(self.setFocus)
-        for key, action in ((Qt.Key_Space, self.toggle), (Qt.Key_R, self.reset), (Qt.Key_F, self.toggle_fullscreen),
-                            (Qt.Key_F11, self.toggle_fullscreen), (Qt.Key_Escape, self.exit_fullscreen)):
-            QShortcut(QKeySequence(key), self).activated.connect(action)
-
-        self.hide_timer = QTimer(self, singleShot=True, interval=3000)
-        self.hide_timer.timeout.connect(self.hide_controls)
-        self.timer = QTimer(self, interval=16, timerType=Qt.PreciseTimer)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start()
+        self.heading.textChanged.connect(self.push_texts)
+        self.subtext.textChanged.connect(self.push_texts)
+        self.show_chk.toggled.connect(lambda _: owner.rebuild_outputs())
         self.mode_changed(self.mode.currentText())
-        QTimer.singleShot(400, lambda: self.chime.prepare(self.cfg["volume"], self.cfg["chime"]))
+        self.push_texts()
 
-    # --- layout: controls sit under the clock, or float over it in full screen ---
-    def relayout(self):
-        if not hasattr(self, "controls"):  # events can arrive before the window is fully built
-            return
-        W, H, ch = self.width(), self.height(), self.controls.sizeHint().height()
-        if self.full:
-            self.display.setGeometry(0, 0, W, H)
-            self.controls.setGeometry(0, H - ch, W, ch)
-            self.controls.raise_()
-        else:
-            self.display.setGeometry(0, 0, W, H - ch)
-            self.controls.setGeometry(0, H - ch, W, ch)
+    def data(self):
+        return dict(mode=self.mode.currentText(), minutes=self.minutes.value(), seconds=self.seconds.value(),
+                    heading=self.heading.text(), subtext=self.subtext.text(),
+                    show=self.show_chk.isChecked(), chime=self.chime_on.isChecked())
 
-    def resizeEvent(self, e):
-        self.relayout()
+    def displays(self):
+        return [self.preview] + self.sinks
 
-    def changeEvent(self, e):
-        self.relayout()
+    def push_texts(self):
+        for d in self.displays():
+            d.heading, d.subtext = self.heading.text(), self.subtext.text()
+            d.update()
 
-    def toggle_fullscreen(self):
-        """Fills the space the ticker and taskbar leave free, unless true full screen is chosen."""
-        if self.full:
-            self.exit_fullscreen()
-            return
-        screens = QGuiApplication.screens()
-        scr = screens[min(self.screen_box.currentIndex(), len(screens) - 1)]
-        self.normal_geom = self.geometry()
-        if self.windowHandle():
-            self.windowHandle().setScreen(scr)
-        g = scr.geometry()
-        self.setGeometry(g.x() + 60, g.y() + 60, 1000, 640)
-        self.full = True
-        if self.cfg["true_full"]:
-            self.showFullScreen()
-        else:
-            gap = int(g.height() * self.cfg["full_gap"] / 100)
-            self.setWindowFlag(Qt.FramelessWindowHint, True)
-            self.show()
-            self.setGeometry(scr.availableGeometry().adjusted(0, 0, 0, -gap))
-        self.relayout()
-        self.poke()
-
-    def exit_fullscreen(self):
-        if not self.full:
-            return
-        self.full = False
-        self.hide_timer.stop()
-        if self.isFullScreen():
-            self.showNormal()
-        else:
-            self.setWindowFlag(Qt.FramelessWindowHint, False)
-            self.show()
-            if self.normal_geom:
-                self.setGeometry(self.normal_geom)
-        self.controls.show()
-        self.display.unsetCursor()
-        self.relayout()
-
-    def poke(self):  # mouse moved: show controls for a few seconds
-        if self.full:
-            self.controls.show()
-            self.controls.raise_()
-            self.display.unsetCursor()
-            self.hide_timer.start()
-
-    def hide_controls(self):
-        if self.full:
-            self.controls.hide()
-            self.display.setCursor(Qt.BlankCursor)
-
-    # --- timing ---
     def elapsed(self):
         return self.base + (time.perf_counter() - self.t0 if self.t0 is not None else 0.0)
 
@@ -526,14 +479,6 @@ class RoundTimer(QWidget):
         self.seconds.setEnabled(text == "Timer")
         self.reset()
 
-    def heading_changed(self, text):
-        self.display.heading = text
-        self.display.update()
-
-    def subtext_changed(self, text):
-        self.display.subtext = text
-        self.display.update()
-
     def tick(self):
         e, running = self.elapsed(), self.t0 is not None
         if self.mode.currentText() == "Timer":
@@ -546,12 +491,171 @@ class RoundTimer(QWidget):
                 neg, red = total >= 1, running or e > 0
                 if running and not self.expired:
                     self.expired = True
-                    self.chime.play(self.cfg)
+                    if self.chime_on.isChecked():
+                        self.owner.chime.play(self.owner.cfg)
         else:
             total, neg, red = int(e), False, False
         m, s = divmod(total, 60)
-        self.display.show_value(min(m, 999), s, neg, red)
-        self.display.tick()
+        for d in self.displays():
+            d.show_value(min(m, 999), s, neg, red)
+            d.tick()
+
+
+class OutputWindow(QWidget):
+    """A clean window for one display: no controls, one or two clocks."""
+
+    def __init__(self, cfg, panels, screen):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setCursor(Qt.BlankCursor)
+        self.cfg, self.screen_ = cfg, screen
+        lay = QBoxLayout(QBoxLayout.TopToBottom if cfg["pair_layout"] == "Stacked" else QBoxLayout.LeftToRight, self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        for n, panel in enumerate(panels):
+            d = FlipDisplay(cfg, self)
+            if n:
+                d.edge = "top" if cfg["pair_layout"] == "Stacked" else "left"
+            d.heading, d.subtext = panel.heading.text(), panel.subtext.text()
+            lay.addWidget(d)
+            panel.sinks.append(d)
+
+    def open(self):
+        """Fills the space the ticker and taskbar leave free, unless true full screen is chosen."""
+        g = self.screen_.geometry()
+        self.setGeometry(g.x() + 60, g.y() + 60, 800, 500)  # move onto the right screen first
+        if self.cfg["true_full"]:
+            self.showFullScreen()
+        else:
+            gap = int(g.height() * self.cfg["full_gap"] / 100)
+            self.show()
+            self.setGeometry(self.screen_.availableGeometry().adjusted(0, 0, 0, -gap))
+
+
+class Controller(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Round Timer - Control")
+        self.resize(1240, 900)
+        self.setMinimumSize(920, 560)
+        self.cfg = defaults()
+        load(self.cfg)
+        self.chime, self.live, self.outputs, self.panels, self.targets = Chime(), False, [], [], []
+
+        self.live_btn = QPushButton("Show on displays")
+        self.live_btn.setCheckable(True)
+        self.live_btn.toggled.connect(self.set_live)
+        start_all, pause_all, reset_all = QPushButton("Start all"), QPushButton("Pause all"), QPushButton("Reset all")
+        rescan, settings = QPushButton("Rescan displays"), QPushButton("Appearance and sound...")
+        bar = QHBoxLayout()
+        for w in (self.live_btn, start_all, pause_all, reset_all, rescan):
+            bar.addWidget(w)
+        bar.addStretch(1)
+        bar.addWidget(settings)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.status = QLabel("")
+        links = [("Website", WEBSITE), ("Buy me a coffee", DONATE),
+                 ("Freeware licence", Path(ICON.parent / "LICENSE.txt").as_uri()),
+                 ("LGPL v3 licence", "https://www.gnu.org/licenses/lgpl-3.0.html"),
+                 ("Qt for Python licences", "https://doc.qt.io/qtforpython-6/licenses.html")]
+        html = " | ".join(f'<a href="{u}">{n}</a>' for n, u in links)
+        footer = QLabel(f"{CREDITS}. Built with PySide6 (Qt), used under the LGPL v3.<br>{html}")
+        footer.setAlignment(Qt.AlignCenter)
+        footer.setOpenExternalLinks(True)
+        lay = QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(self.scroll, 1)
+        lay.addWidget(self.status)
+        lay.addWidget(footer)
+
+        start_all.clicked.connect(lambda: [p.toggle() for p in self.panels if p.t0 is None])
+        pause_all.clicked.connect(lambda: [p.toggle() for p in self.panels if p.t0 is not None])
+        reset_all.clicked.connect(lambda: [p.reset() for p in self.panels])
+        rescan.clicked.connect(self.rescan)
+        settings.clicked.connect(self.open_settings)
+        QShortcut(QKeySequence(Qt.Key_Escape), self).activated.connect(lambda: self.live_btn.setChecked(False))
+        app = QGuiApplication.instance()  # plug in or unplug a TV and the list follows
+        app.screenAdded.connect(self.screens_changed)
+        app.screenRemoved.connect(self.screens_changed)
+        self.rescan()
+        self.timer = QTimer(self, interval=16, timerType=Qt.PreciseTimer)
+        self.timer.timeout.connect(lambda: [p.tick() for p in self.panels])
+        self.timer.start()
+        QTimer.singleShot(400, lambda: self.chime.prepare(self.cfg["volume"], self.cfg["chime"]))
+
+    # --- displays: two timers for each external screen ---
+    def external_screens(self):
+        main = QGuiApplication.primaryScreen()
+        ext = sorted((s for s in QGuiApplication.screens() if s != main),
+                     key=lambda s: (s.geometry().x(), s.geometry().y()))
+        return (ext or [main])[:MAX_SCREENS]
+
+    def screens_changed(self, _=None):
+        QTimer.singleShot(600, self.rescan)
+
+    def rescan(self):
+        self.close_outputs()  # outputs hold on to screens that may be gone
+        self.targets = self.external_screens()
+        external = [s for s in QGuiApplication.screens() if s != QGuiApplication.primaryScreen()]
+        need = PER_SCREEN * len(self.targets)
+        for p in self.panels:
+            p.setParent(None)  # keep the timers (and any running clocks) while the rows are rebuilt
+        while len(self.panels) < need:
+            self.panels.append(TimerPanel(self, len(self.panels), self.cfg["timers"][len(self.panels)]))
+        for p in self.panels[need:]:
+            self.cfg["timers"][self.panels.index(p)] = p.data()
+            p.deleteLater()
+        self.panels = self.panels[:need]
+        box = QWidget()
+        vbox = QVBoxLayout(box)
+        for k, screen in enumerate(self.targets):
+            g = screen.geometry()
+            head = QLabel(f"<b>Display {k + 1}: {screen.name()} ({g.width()}x{g.height()})</b>")
+            row = QHBoxLayout()
+            vbox.addWidget(head)
+            vbox.addLayout(row)
+            for j in range(PER_SCREEN):
+                panel = self.panels[k * PER_SCREEN + j]
+                panel.setTitle(f"Timer {k * PER_SCREEN + j + 1}")
+                row.addWidget(panel)
+                panel.show()
+        vbox.addStretch(1)
+        self.scroll.setWidget(box)
+        found = len(external)
+        self.status.setText(f"{found} external display{'s' if found != 1 else ''} found: {len(self.panels)} timers."
+                            if found else "No external display found, so the timers use the main display.")
+        if self.live:
+            self.rebuild_outputs()
+
+    # --- output windows ---
+    def set_live(self, on):
+        self.live = on
+        self.live_btn.setText("Hide displays" if on else "Show on displays")
+        self.rebuild_outputs()
+
+    def close_outputs(self):
+        for panel in self.panels:
+            panel.sinks = []
+        for w in self.outputs:
+            w.close()
+            w.deleteLater()
+        self.outputs = []
+
+    def rebuild_outputs(self):
+        self.close_outputs()
+        if not self.live:
+            return
+        for k, screen in enumerate(self.targets):
+            shown = [p for p in self.panels[k * PER_SCREEN:(k + 1) * PER_SCREEN] if p.show_chk.isChecked()]
+            if shown:
+                win = OutputWindow(self.cfg, shown, screen)
+                win.open()
+                self.outputs.append(win)
+        for panel in self.panels:
+            panel.push_texts()
 
     # --- settings ---
     def open_settings(self):
@@ -559,12 +663,16 @@ class RoundTimer(QWidget):
         if dlg.exec():
             self.cfg.update(dlg.values())
             self.chime.prepare(self.cfg["volume"], self.cfg["chime"])
-            self.display.update()
+            self.rebuild_outputs()
+            for panel in self.panels:
+                panel.preview.update()
             self.save()
 
     def save(self):
-        self.cfg.update(mode=self.mode.currentText(), minutes=self.minutes.value(), seconds=self.seconds.value(),
-                        heading=self.heading.text(), subtext=self.subtext.text(), screen=self.screen_box.currentIndex())
+        timers = list(self.cfg["timers"])
+        for i, p in enumerate(self.panels):
+            timers[i] = p.data()
+        self.cfg["timers"] = timers
         try:
             CFG.write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
         except OSError:
@@ -572,6 +680,7 @@ class RoundTimer(QWidget):
 
     def closeEvent(self, e):
         self.save()
+        self.close_outputs()
         e.accept()
         QApplication.quit()
 
@@ -579,6 +688,6 @@ class RoundTimer(QWidget):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(ICON)))
-    win = RoundTimer()
+    win = Controller()
     win.show()
     sys.exit(app.exec())
